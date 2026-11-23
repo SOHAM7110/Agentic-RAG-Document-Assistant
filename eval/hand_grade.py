@@ -8,7 +8,7 @@ import csv, json, random, sys
 from config import RESULTS_DIR
 
 SHEET, KEY = RESULTS_DIR / "hand_grade.csv", RESULTS_DIR / "hand_grade_key.csv"
-QUOTA = {"single": 5, "multihop": 5, "numerical": 4, "ambiguous": 2, "unanswerable": 4}
+QUOTA = {"single": 4, "multihop": 6, "numerical": 5, "ambiguous": 2, "unanswerable": 3}      # 17 answerable + 3 refusals
 SYSTEMS = ("agent", "hybrid_rerank_rag")
 
 
@@ -27,8 +27,18 @@ def pick_sample(rows: list[dict], quota: dict = QUOTA, systems=SYSTEMS, seed: in
     return out
 
 
+def current_rows(rows: list[dict], fp: dict) -> list[dict]:
+    """Only rows produced by the CURRENT code and index (results/per_question.jsonl accumulates across runs and may hold older ones)."""
+    return [r for r in rows if r.get("code") == fp["code"] and r.get("index") == fp["index"]]
+
+
 def sample(n: int = 20):
-    rows = [json.loads(l) for l in (RESULTS_DIR / "per_question.jsonl").read_text().splitlines() if l.strip()]
+    from eval import fingerprint as F
+    allrows = [json.loads(l) for l in (RESULTS_DIR / "per_question.jsonl").read_text().splitlines() if l.strip()]
+    rows = current_rows(allrows, F.compute())
+    if len(rows) < len(allrows):
+        print(f"note: ignoring {len(allrows) - len(rows)} stored answers produced by older code/index; {len(rows)} current answers available")
+    if not rows: raise SystemExit("no answers from the current code and index yet - run the evaluation first")
     chosen = pick_sample(rows)
     if len(chosen) < n:                       # not every type evaluated yet: top up with any other rows
         have = {(r["id"], r["system"]) for r in chosen}
@@ -51,7 +61,9 @@ def _stats(pairs):
     h = [a for a, _ in pairs]; j = [b for _, b in pairs]
     po = sum(a == b for a, b in pairs) / n
     pe = sum((h.count(c) / n) * (j.count(c) / n) for c in (0, 1))
-    return {"n": n, "agreement": round(po, 3), "cohen_kappa": round((po - pe) / (1 - pe), 3) if pe < 1 else None,
+    from eval.metrics import wilson
+    lo, hi = wilson(sum(a == b for a, b in pairs), n)
+    return {"n": n, "agreement": round(po, 3), "agreement_95ci": [round(lo, 2), round(hi, 2)], "cohen_kappa": round((po - pe) / (1 - pe), 3) if pe < 1 else None,
             "judge_too_lenient": sum(1 for a, b in pairs if b == 1 and a == 0), "judge_too_strict": sum(1 for a, b in pairs if b == 0 and a == 1)}
 
 
@@ -64,7 +76,7 @@ def agree():
            "answerable": _stats([(a, b) for a, b, t in pairs if t != "unanswerable"]),
            "unanswerable": _stats([(a, b) for a, b, t in pairs if t == "unanswerable"])}
     n_ans = out["answerable"]["n"] if out["answerable"] else 0
-    if n_ans < 10: print(f"WARNING: only {n_ans} answerable answers labelled - agreement on them is not meaningful; label at least 10.")
+    if n_ans < 12: print(f"WARNING: only {n_ans} answerable answers labelled - label at least 12-15 answerable ones, otherwise agreement says nothing about the judge on real answers.")
     flat = dict(out["overall"], answerable=out["answerable"], unanswerable=out["unanswerable"])
     (RESULTS_DIR / "judge_agreement.json").write_text(json.dumps(flat, indent=1)); print(json.dumps(out, indent=1))
 

@@ -26,7 +26,8 @@ ANSWER_SYSTEM = """You answer questions strictly from the numbered context passa
 Rules:
 1. Every sentence that states a fact MUST end with its supporting passage number(s) in plain ASCII square brackets, exactly like [2] or [1][3]. Never use other bracket styles (no 【2】, no (Passage 2), no footnotes).
 2. Use only information in the passages or the tool results. Never use outside knowledge.
-3. If the passages do not contain the answer, reply with exactly: INSUFFICIENT_EVIDENCE
+3. If the passages do not contain the answer, reply with INSUFFICIENT_EVIDENCE followed by a colon and ONE sentence naming exactly what information is missing
+   (e.g. 'INSUFFICIENT_EVIDENCE: the passages do not state how often the risk categorisation is reviewed').
 4. If the evidence is partial or ambiguous, say so explicitly ("The documents only state ...").
 5. Be concise: 1-3 sentences.
 6. Check that every number belongs to the thing asked about (e.g. a group limit is not a single-counterparty limit, and a paragraph number such as '15.20' is not a value). Prefer exact figures from the passages."""

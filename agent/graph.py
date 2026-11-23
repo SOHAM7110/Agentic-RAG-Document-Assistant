@@ -7,7 +7,7 @@ Hard limits: MAX_LOOPS retrieval loops and TOKEN_BUDGET tokens per query, so it 
 from __future__ import annotations
 import json, re, threading, time
 from typing import Any, TypedDict
-from config import MAX_LOOPS, TOKEN_BUDGET, TOP_K, GRADE_FLOOR, PROMPT_PASSAGES
+from config import MAX_LOOPS, TOKEN_BUDGET, TOP_K, GRADE_FLOOR, PROMPT_PASSAGES, LLM_SEPARATE_GRADER as SEPARATE_GRADER
 from ingest.facts import FACT_SPEC
 from llm.base import LLMError, LLMQuotaError
 from retrieval.retriever import ctx_text
@@ -23,7 +23,7 @@ except Exception:                              # pragma: no cover
 
 
 class State(TypedDict, total=False):
-    question: str; plan: dict; queries: list; loops: int; evidence: list; coverages: list; progress: int; tried: list; stalled: bool
+    question: str; plan: dict; queries: list; loops: int; evidence: list; coverages: list; progress: int; tried: list; stalled: bool; model_insufficient: bool
     sufficient: bool; reason: str; tool_results: list; answer: str; claims: list
     citations: list; refused: bool; trace: list; tokens: int; degraded: bool; passages: list
 
@@ -179,7 +179,7 @@ class Agent:
         ev = merged[:8]
         tok = sum(approx_tokens(self.r.chunks[e["idx"]]["text"]) for e in ev)
         self._rs()["tokens"] += tok // 2
-        return {"plan": plan, "queries": queries, "loops": loops, "evidence": ev, "coverages": cov, "progress": progress,
+        return {"plan": plan, "queries": queries, "loops": loops, "evidence": ev, "coverages": cov, "progress": progress, "stalled": False,
                 "trace": self._trace(st, "retrieve", f"loop {loops}: {len(queries)} query(ies) -> {len(ev)} chunks (hybrid+rerank){note}", t0,
                                      queries=[q["q"] for q in queries], hits=[self.r.chunks[e["idx"]]["id"] for e in ev], coverage=cov)}
 
@@ -203,6 +203,11 @@ class Agent:
         h = heuristic()
         if self.llm.offline:
             out = h; self._llm(st, P.GRADE_SYSTEM, st["question"], lambda: h)
+        elif not SEPARATE_GRADER:
+            # cheap gate only: the ANSWER call is the real sufficiency judgement (it replies INSUFFICIENT_EVIDENCE: <what is missing>), so a
+            # separate LLM grader would pay for the same judgement twice on the same passages.
+            floor = min((c["coverage"] for c in cov), default=0)
+            out = {"sufficient": floor >= GRADE_FLOOR, "reason": f"evidence coverage {floor:.2f}" + ("" if floor >= GRADE_FLOOR else f" is below {GRADE_FLOOR}")}
         else:
             user = f"Question: {st['question']}\n\nPassages:\n{P.format_passages(self._ev_chunks(st)[:self._lim(st)])}"
             out = self._llm(st, P.GRADE_SYSTEM, user, lambda: h)
@@ -251,11 +256,20 @@ class Agent:
                                      + (" (doc filter dropped)" if new_queries[0].get("drop") else "")
                                      + (" | no new query possible -> stop" if stalled else ""), t0, queries=[q["q"] for q in new_queries])}
 
+    def route_after_answer(self, st):
+        if (st.get("model_insufficient") and st["loops"] < MAX_LOOPS and self._rs()["tokens"] <= TOKEN_BUDGET
+                and not st.get("stalled")                                           # the last rewrite could not form a new query: stop
+                and not (st["loops"] >= 2 and st.get("progress", 1) == 0)):
+            return "rewrite"
+        return "verify"
+
     def route_after_rewrite(self, st):
         return "tools" if st.get("stalled") else "retrieve"
 
     def tools(self, st):
         t0 = time.perf_counter(); plan = st["plan"]; res: list[T.ToolResult] = []
+        if st.get("model_insufficient") and st.get("loops", 1) > 1 and st.get("progress", 1) == 0:
+            return {"tool_results": [], "trace": self._trace(st, "tools", "skipped (retry added no evidence)", t0)}
         asp, ents = plan["aspect"], plan["entities"]
         if plan["type"] == "compare" and asp and len(ents) >= 2 and all(self.r.facts.get(e) for e in ents):
             res.append(T.compare(self.r, ents, asp))
@@ -301,11 +315,15 @@ class Agent:
 
     def answer(self, st):
         t0 = time.perf_counter(); plan = st["plan"]
+        if st.get("model_insufficient") and st.get("loops", 1) > 1 and st.get("progress", 1) == 0:
+            reason = (st.get("reason", "") or "the passages do not state it") + " | the retry found no new evidence"
+            return {"answer": f"I can't answer this from the provided documents ({reason}).", "claims": [], "refused": True, "model_insufficient": True,
+                    "passages": [c["id"] for c in self._passages(st)], "trace": self._trace(st, "answer", "refused without a model call: retry added no evidence", t0)}
         passages = self._passages(st)
         num = {c["id"]: i for i, c in enumerate(passages, 1)}
         tools_ok = [r for r in st["tool_results"] if r["ok"]]
         refuse = (not st["sufficient"]) or not passages
-        claims: list[dict] = []; attributed = 0
+        claims: list[dict] = []; attributed = 0; model_insufficient = False
         if not refuse:
             if self.llm.offline:
                 claims = self._compose_offline(st, passages, num, tools_ok)
@@ -313,7 +331,10 @@ class Agent:
                 tool_txt = "\n".join(f"TOOL RESULT {r['tool']}({r['args']}) = {r['output']} {''.join('[' + str(num[s]) + ']' for s in r['sources'] if s in num)}" for r in tools_ok)
                 user = f"Question: {st['question']}\n\nPassages:\n{P.format_passages(passages)}\n\n{tool_txt}"
                 txt = self._llm(st, P.ANSWER_SYSTEM, user, lambda: "INSUFFICIENT_EVIDENCE", json_mode=False)
-                if "INSUFFICIENT_EVIDENCE" in txt: refuse = True
+                if "INSUFFICIENT_EVIDENCE" in txt:
+                    refuse = True; model_insufficient = True
+                    missing = re.split(r"INSUFFICIENT_EVIDENCE[\s:\-\u2013]*", txt, maxsplit=1)[-1].strip().strip(".")
+                    st = dict(st, reason=missing)                       # becomes the retry's search target (and the refusal reason)
                 else:
                     claims = self._claims_from_text(txt)
                     attributed = self._attribute(claims, passages)
@@ -321,10 +342,10 @@ class Agent:
         if refuse:
             reason = st.get("reason", "") + (" | rewritten searches found no new evidence" if st.get("loops", 1) > 1 and st.get("progress", 1) == 0 else "") + (" | no new query could be formed" if st.get("stalled") else "")
             text = f"I can't answer this from the provided documents ({reason or 'no supporting evidence found'})."
-            return {"answer": text, "claims": [], "refused": True, "passages": [c["id"] for c in passages],
-                    "trace": self._trace(st, "answer", "refused: evidence insufficient", t0)}
+            return {"answer": text, "claims": [], "refused": True, "passages": [c["id"] for c in passages], "model_insufficient": model_insufficient,
+                    "reason": st.get("reason", ""), "trace": self._trace(st, "answer", "refused: evidence insufficient" + (f" - missing: {st.get('reason', '')[:120]}" if model_insufficient else ""), t0)}
         text = " ".join(c["text"] + "".join(f"[{n}]" for n in c["cites"]) for c in claims)
-        return {"answer": text, "claims": claims, "refused": False, "passages": [c["id"] for c in passages],
+        return {"answer": text, "claims": claims, "refused": False, "model_insufficient": False, "passages": [c["id"] for c in passages],
                 "trace": self._trace(st, "answer", f"{len(claims)} claim(s), {len({n for c in claims for n in c['cites']})} citation(s)" + (f" ({attributed} attributed post-hoc: model gave no [n] markers)" if attributed else ""), t0, answer=text)}
 
     def _claims_from_text(self, txt: str) -> list[dict]:
@@ -433,7 +454,8 @@ class Agent:
         g.set_entry_point("plan")
         g.add_edge("plan", "retrieve"); g.add_edge("retrieve", "grade")
         g.add_conditional_edges("grade", self.route_after_grade, {"rewrite": "rewrite", "tools": "tools"})
-        g.add_conditional_edges("rewrite", self.route_after_rewrite, {"retrieve": "retrieve", "tools": "tools"}); g.add_edge("tools", "answer"); g.add_edge("answer", "verify"); g.add_edge("verify", END)
+        g.add_conditional_edges("rewrite", self.route_after_rewrite, {"retrieve": "retrieve", "tools": "tools"}); g.add_edge("tools", "answer")
+        g.add_conditional_edges("answer", self.route_after_answer, {"rewrite": "rewrite", "verify": "verify"}); g.add_edge("verify", END)
         return g.compile()
 
     def run(self, question: str) -> dict:

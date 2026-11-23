@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from config import CHUNK_MAX_CHARS
 from retrieval.text import split_sentences
-from .parse import MARKER, ParsedDoc, is_heading
+from .parse import ParsedDoc, is_heading
 
 
 def chunk_doc(doc: ParsedDoc, max_chars: int = CHUNK_MAX_CHARS) -> list[dict]:
@@ -34,12 +34,6 @@ def chunk_doc(doc: ParsedDoc, max_chars: int = CHUNK_MAX_CHARS) -> list[dict]:
     for pno in sorted(doc.pages):
         for line in doc.pages[pno]:
             if line.text == title_line and pno == 1 and line.size > doc.body_size + 3:
-                continue
-            # Hanging paragraph labels may be extracted on a separate line at
-            # the vertical position of a wrapped text line. Keeping them here
-            # inserts e.g. ``(1)`` into the middle of a sentence after prose
-            # joining, and can make its meaning appear to change.
-            if MARKER.fullmatch(line.text.strip()):
                 continue
             if is_heading(line, doc.body_size):
                 flush_prose()

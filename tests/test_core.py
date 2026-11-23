@@ -135,7 +135,53 @@ def test_stratified_sampling_and_balanced_hand_grade_sample():
     rows = [{"id": g["id"], "type": g["type"], "system": sy, "correct": 1.0} for g in gold for sy in ("agent", "hybrid_rerank_rag", "naive_rag")]
     smp = pick_sample(rows)
     assert len(smp) == 20 and {r["system"] for r in smp} == {"agent", "hybrid_rerank_rag"}
-    assert sum(r["type"] != "unanswerable" for r in smp) == 16 and len({(r["id"], r["system"]) for r in smp}) == 20
+    assert sum(r["type"] != "unanswerable" for r in smp) == 17 and len({(r["id"], r["system"]) for r in smp}) == 20
+
+
+def test_hand_grade_ignores_rows_from_older_code_or_index():
+    from eval.hand_grade import current_rows
+    fp = {"code": "c2", "index": "i2"}
+    rows = [{"id": "a", "code": "c2", "index": "i2"}, {"id": "b", "code": "c1", "index": "i2"}, {"id": "c", "code": "c2", "index": "i1"}, {"id": "d"}]
+    assert [r["id"] for r in current_rows(rows, fp)] == ["a"]
+
+
+def test_interleave_balances_question_types():
+    from eval.run_eval import interleave
+    gold = [{"id": f"{t}{i}", "type": t} for t in ("single", "multihop", "numerical") for i in range(6)]
+    first6 = [g["type"] for g in interleave(gold)[:6]]
+    assert set(first6) == {"single", "multihop", "numerical"} and first6[0] == "multihop"      # scarce / agent-relevant types come first
+
+
+def test_fingerprint_round_trip_and_stability():
+    from eval import fingerprint as F
+    a, b = F.compute("m1"), F.compute("m1")
+    assert a == b and a["id"] != F.compute("m2")["id"] and F.parse(F.comment(a)) == a
+
+
+def test_quota_stop_leaves_a_balanced_paired_set():
+    """If the free-tier limit ends the run, every system must have answered the same questions, spread across types (not 'baselines done,
+    agent stuck at the first ids')."""
+    from agent import prompts as P
+    from agent.graph import Agent
+    from eval.judge import Judge
+    from eval.run_eval import run_systems
+    from llm.base import LLM, LLMQuotaError, LLMResult, OfflineLLM
+    class Flaky(LLM):
+        name = "flaky"; offline = False; calls = 0
+        def generate(self, system, user, json_mode=False, max_tokens=600):
+            Flaky.calls += 1
+            if Flaky.calls > 25: raise LLMQuotaError("daily limit (simulated)")
+            if system == P.ANSWER_SYSTEM: return LLMResult("The limit is 20 percent [1].", 300, 20)
+            import json as _j
+            return LLMResult(_j.dumps({"type": "single", "sub_questions": [], "expression": "", "results": [{"id": 1, "supported": True}]}), 100, 10)
+    gold = [{"id": f"{t}{i}", "type": t, "question": "What is the single counterparty exposure limit?", "gold_answer": "20 percent", "answer_keys": ["20"], "gold_sources": []}
+            for i in range(5) for t in ("single", "multihop", "numerical")]
+    rows, stop = run_systems(H.regulatory_retriever(), gold, Flaky(), Judge(OfflineLLM()))
+    assert stop.startswith("STOPPED")
+    per_sys = {s: {r["id"] for r in rows if r["system"] == s} for s in {r["system"] for r in rows}}
+    full = set.intersection(*per_sys.values())
+    assert len(per_sys) == 4 and len(full) >= 2 and max(len(v) for v in per_sys.values()) - len(full) <= 1
+    assert len({r["type"] for r in rows if r["id"] in full}) >= 2
 
 
 # ------------------------------------------------------------------ offline (rule-based) agent on the synthetic demo corpus
@@ -162,6 +208,10 @@ def test_golden_set_schema():
         assert {"id", "type", "question", "gold_answer", "answer_keys", "gold_sources"} <= set(r)
         if r["type"] != "unanswerable": assert all(s["pages"] for s in r["gold_sources"])
         else: assert r["gold_sources"] == []
+    lock = GOLDEN_PATH.parent / "golden_set.lock"
+    if lock.exists():
+        import hashlib
+        assert json.loads(lock.read_text())["sha256"] == hashlib.sha256(GOLDEN_PATH.read_bytes().replace(b"\r\n", b"\n")).hexdigest(), "golden set changed after it was frozen"
 
 
 if __name__ == "__main__":

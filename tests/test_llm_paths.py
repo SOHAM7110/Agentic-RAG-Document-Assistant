@@ -134,59 +134,62 @@ def test_entity_linking_separates_near_duplicate_documents():
 
 
 def test_grader_and_answerer_see_the_same_passages():
+    """Only relevant to the optional old design (LLM_SEPARATE_GRADER=1): the grader must never judge evidence the answerer cannot see."""
+    import agent.graph as G
     seen = {}
     class Spy(FakeLLM):
         def generate(self, system, user, json_mode=False, max_tokens=600):
             if system == P.GRADE_SYSTEM: seen["grade"] = user.count("\n[")
             if system == P.ANSWER_SYSTEM: seen["answer"] = user.count("\n[")
             return super().generate(system, user, json_mode, max_tokens)
-    _agent(Spy(qtype="compare", subs=["single counterparty exposure limit", "group of connected counterparties exposure limit"])).run("Compare the single and group limits")
+    G.SEPARATE_GRADER = True
+    try:
+        _agent(Spy(qtype="compare", subs=["single counterparty exposure limit", "group of connected counterparties exposure limit"])).run("Compare the single and group limits")
+    finally:
+        G.SEPARATE_GRADER = False
     assert seen["grade"] == seen["answer"] and seen["answer"] >= 1, seen
 
 
-def test_retry_stops_when_a_rewrite_finds_nothing_new():
-    class NeverSufficient(FakeLLM):
-        def generate(self, system, user, json_mode=False, max_tokens=600):
-            if system == P.GRADE_SYSTEM: return LLMResult(json.dumps({"sufficient": False, "reason": "no minimum stated"}), 100, 10)
-            return super().generate(system, user, json_mode, max_tokens)
-    r = _agent(NeverSufficient()).run("What is the single counterparty exposure limit?")
-    assert r["refused"] and r["loops"] == 2 and "no new evidence" in r["answer"]      # tiny corpus: loop 2 adds nothing -> stop early
+def test_default_agent_makes_no_separate_grader_call():
+    llm = FakeLLM()
+    r = _agent(llm).run("What is the single counterparty exposure limit?")
+    assert not r["refused"] and not any(c.startswith(P.GRADE_SYSTEM[:20]) for c in llm.calls), llm.calls
 
+def test_retry_stops_when_a_rewrite_finds_nothing_new():
+    r = _agent(FakeLLM(answer="INSUFFICIENT_EVIDENCE: no minimum stated")).run("What is the single counterparty exposure limit?")
+    assert r["refused"] and r["loops"] == 2 and "no new evidence" in r["answer"], (r["loops"], r["answer"])    # tiny corpus: loop 2 adds nothing -> stop, no 3rd model call
 
 def test_rewrite_is_told_what_is_missing_and_never_mentions_scheme_terms():
     seen = {}
     class Spy(FakeLLM):
         def generate(self, system, user, json_mode=False, max_tokens=600):
             if system == P.REWRITE_SYSTEM: seen["user"] = user
-            if system == P.GRADE_SYSTEM: return LLMResult(json.dumps({"sufficient": False, "reason": "does not state the review frequency"}), 100, 10)
             return super().generate(system, user, json_mode, max_tokens)
-    _agent(Spy()).run("How often must the risk categorisation be reviewed?")
-    assert "does not state the review frequency" in seen["user"]
+    _agent(Spy(answer="INSUFFICIENT_EVIDENCE: the passages do not state the review frequency")).run("How often must the risk categorisation be reviewed?")
+    assert "the passages do not state the review frequency" in seen["user"]
     for scheme_word in ("programme outlay", "benefit amount", "nodal ministry", "minimum age"):
         assert scheme_word not in P.REWRITE_SYSTEM
 
-
 def test_rewrite_never_repeats_a_query_and_stops_when_it_cannot_change_it():
-    class Same(FakeLLM):
-        reason = "does not state the review frequency"
+    class Echo(FakeLLM):
+        missing = "the passages do not state the review frequency"
         def generate(self, system, user, json_mode=False, max_tokens=600):
-            if system == P.GRADE_SYSTEM: return LLMResult(json.dumps({"sufficient": False, "reason": self.reason}), 100, 10)
+            if system == P.ANSWER_SYSTEM: return LLMResult("INSUFFICIENT_EVIDENCE" + (f": {self.missing}" if self.missing else ""), 300, 20)
             if system == P.REWRITE_SYSTEM:      # a model that just echoes the previous query
                 prev = [l for l in user.splitlines() if l.startswith("Previous query:")][0].split(":", 1)[1].strip()
                 return LLMResult(json.dumps({"query": prev}), 100, 10)
             return super().generate(system, user, json_mode, max_tokens)
-    r = _agent(Same()).run("How often must the risk categorisation be reviewed?")
+    r = _agent(Echo()).run("How often must the risk categorisation be reviewed?")
     qs = [t["data"]["queries"][0] for t in r["trace"] if t["node"] == "retrieve"]
     assert len(set(qs)) == len(qs), qs                          # no query is ever searched twice
-    class Mute(Same): reason = ""
+    class Mute(Echo): missing = ""
     r2 = _agent(Mute()).run("How often must the risk categorisation be reviewed?")
     assert r2["refused"] and r2["loops"] == 1 and "no new query" in r2["answer"], (r2["loops"], r2["answer"])
-
 
 def test_control_model_does_the_control_steps_and_main_model_only_answers():
     main, ctl = FakeLLM(), FakeLLM()
     r = Agent(H.regulatory_retriever(), main, ctl).run("What is the single counterparty exposure limit?")
-    assert not r["refused"] and len(main.calls) == 1 and len(ctl.calls) >= 3, (main.calls, ctl.calls)
+    assert not r["refused"] and len(main.calls) == 1 and len(ctl.calls) >= 2, (main.calls, ctl.calls)
 
 
 def test_dense_grounded_baseline_uses_dense_retrieval_and_the_grounded_prompt():
@@ -195,14 +198,15 @@ def test_dense_grounded_baseline_uses_dense_retrieval_and_the_grounded_prompt():
     assert r["system"] == "dense_grounded_rag" and r["refused"] and "dense" in r["trace"][0]["summary"]
 
 
-def test_loops_are_bounded():
-    class NeverSufficient(FakeLLM):
-        def generate(self, system, user, json_mode=False, max_tokens=600):
-            if system == P.GRADE_SYSTEM: return LLMResult(json.dumps({"sufficient": False, "reason": "no"}), 100, 10)
-            return super().generate(system, user, json_mode, max_tokens)
-    r = _agent(NeverSufficient()).run("What is the single counterparty exposure limit?")
-    assert r["loops"] <= 3 and r["terminated"]
+def test_no_cycle_when_rewrite_stalls_and_every_call_fails():
+    """Regression: stalled rewrite -> answer -> insufficient -> rewrite ... never reached a retrieve, so it cycled until the recursion limit."""
+    r = _agent(FakeLLM(fail=True)).run("What is the single counterparty exposure limit?")
+    assert r["terminated"] and r["degraded"] and r["answer"] and "Internal error" not in r["answer"], r["answer"]
 
+
+def test_loops_are_bounded():
+    r = _agent(FakeLLM(answer="INSUFFICIENT_EVIDENCE: nothing")).run("What is the single counterparty exposure limit?")
+    assert r["loops"] <= 3 and r["terminated"] and r["refused"]
 
 if __name__ == "__main__":
     for n, f in list(globals().items()):

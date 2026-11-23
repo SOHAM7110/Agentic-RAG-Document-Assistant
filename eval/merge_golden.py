@@ -14,8 +14,13 @@ CAP = {"single": 35, "multihop": 25, "numerical": 15, "unanswerable": 15, "ambig
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(GOLDEN_PATH)); ap.add_argument("--seed", type=int, default=42); ap.add_argument("--keep-all", action="store_true")
+    ap.add_argument("--freeze", action="store_true", help="write eval/golden_set.lock (sha256) so later edits are detected")
+    ap.add_argument("--force", action="store_true", help="overwrite a frozen golden set")
     a = ap.parse_args()
     here = Path(__file__).parent
+    lock = here / "golden_set.lock"
+    if lock.exists() and not a.force and not a.freeze:
+        raise SystemExit("golden_set.jsonl is FROZEN (eval/golden_set.lock). Results depend on it; use --force only if you intend to invalidate them.")
     rows = [json.loads(l) for f in sorted(glob.glob(str(here / "golden_round*.jsonl"))) for l in open(f, encoding="utf-8") if l.strip()]
     ids = [r["id"] for r in rows]; assert len(ids) == len(set(ids)), "duplicate ids"
     by = defaultdict(list)
@@ -30,6 +35,10 @@ def main():
     if out.exists(): shutil.copy(out, out.with_name("golden_set.previous.jsonl"))
     out.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in kept) + "\n", encoding="utf-8")
     c = Counter(r["type"] for r in kept); n = len(kept)
+    if a.freeze:
+        import hashlib, time
+        lock.write_text(json.dumps({"sha256": hashlib.sha256(out.read_bytes().replace(b"\r\n", b"\n")).hexdigest(), "n": n, "frozen": time.strftime("%Y-%m-%d")}))
+        print(f"froze {out.name}: {n} questions -> {lock.name}")
     print(f"read {len(rows)} questions -> wrote {n} to {out}")
     print({t: f"{c[t]} ({100 * c[t] // n}%)" for t in CAP})
 

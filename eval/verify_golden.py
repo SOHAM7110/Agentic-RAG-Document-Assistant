@@ -32,6 +32,12 @@ def main():
             for phrase in src.get("must_contain", q["answer_keys"]):
                 if norm(phrase) not in text:
                     print(f"[{q['id']}] '{phrase}' NOT on pages {src['pages']} of {src['doc']}"); bad += 1
+    lock = Path(__file__).parent / "golden_set.lock"
+    if lock.exists() and gp.resolve() == Path(GOLDEN_PATH).resolve():
+        import hashlib
+        want = json.loads(lock.read_text())["sha256"]
+        if hashlib.sha256(gp.read_bytes().replace(b"\r\n", b"\n")).hexdigest() != want:
+            print("PROBLEM: golden_set.jsonl differs from golden_set.lock (it is frozen)"); bad += 1
     types = {}
     for q in rows: types[q["type"]] = types.get(q["type"], 0) + 1
     print(f"\n{len(rows)} questions {types} | {bad} problem(s)")

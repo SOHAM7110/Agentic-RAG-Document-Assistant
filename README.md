@@ -35,11 +35,12 @@ question
 [LangGraph state graph]  (bundled mini engine if langgraph is not installed)
   1 plan      type (single/compare/numeric) + sub-questions (one per distinct fact) + link NAMED documents ("payments banks ... small finance banks")
   2 retrieve  hybrid (dense+BM25) -> RRF -> cross-encoder rerank; one search INSIDE each linked document; evidence is kept across loops
-  3 grade     is the evidence sufficient? (sees exactly the passages the answerer will see)
-       no -> 4 rewrite: query targeted at what the grader says is missing -> back to 2   (max 3 loops, token budget, stops if a retry finds nothing new)
-  5 tools     calculator (safe AST) | facts lookup | compare   (facts table is only used when the corpus has "label | value" tables)
-  6 answer    grounded; cite every claim [n]; refuse with INSUFFICIENT_EVIDENCE when the passages do not answer
-  7 verify    each claim must follow from its cited passages + facts in the question + tool results; unsupported claims are dropped or the answer is refused
+  3 gate      a cheap check that the retrieved passages cover the question's words (no model call)
+  4 answer    grounded; cites every claim [n]; replies "INSUFFICIENT_EVIDENCE: <what is missing>" if the passages do not answer
+       insufficient -> rewrite: a query aimed at exactly what is missing (never a query already tried; evidence is kept) -> back to retrieve
+                       (max 3 loops, token budget, stops when a retry adds no new evidence or no new query can be formed)
+  tools       calculator (safe AST; numeric questions) | facts lookup | compare - the facts table is only used when the corpus has "label | value" tables
+  verify      each claim must follow from its cited passages + facts in the question + tool results; unsupported claims are dropped or the answer is refused
   v
 FastAPI (/query /ingest /health, JSONL log, LRU cache)  ->  Streamlit UI: answer, citations, retrieved chunks, step-by-step trace
 ```
@@ -58,20 +59,34 @@ python -m streamlit run ui\app.py                  # UI (after setting the LLM i
 ```
 Copy `.env.example` to `.env` and put your Groq key in it (create one at console.groq.com -> API Keys; never commit it).
 
-### Run the evaluation (stratified sample, ~2-3 days of free-tier quota)
-Running everything is not necessary or affordable on the free tier (agent ~4-6k tokens/question, 200k tokens/day for `gpt-oss-120b`). Instead evaluate a
-**seeded, stratified sample**: 12 single-fact, 12 multi-hop, 10 numerical, 6 tricky-wording **answerable** questions plus 6 unanswerable ones, all four systems,
-with the eight debugging questions left out (`DEV_IDS` in the Makefile). Estimated cost ~420k tokens on one model; ~240k on the main model if you set
-`LLM_CONTROL_MODEL=openai/gpt-oss-20b` (the agent's plan/grade/rewrite/verify steps then use the second model's quota). Every response is cached, so a rate-limit
-stop (`STOPPED at ...`) just means "run the same command tomorrow".
+### Run the evaluation (stratified sample, a few days of free-tier quota)
+The free allowance for `gpt-oss-120b` is ~200,000 tokens/day. The agent now makes 3 model calls per answered question (plan, answer, verify - the old separate
+"grader" call was removed; the answer step judges sufficiency and says what is missing), so expect roughly 3-4k tokens per agent question, ~1.4k for each
+single-shot baseline and ~0.9k for naive RAG: ~360k tokens for the sample below on one model, ~250k on the main model if you set `LLM_CONTROL_MODEL=openai/gpt-oss-20b`.
+**These are estimates - check the token column of your own run.** All earlier cached answers are invalid (prompts, chunking and code changed).
 ```powershell
-python -m eval.run_eval --stratified single=12,multihop=12,numerical=10,ambiguous=6,unanswerable=6 --exclude r1_001,r1_020,r2_013,r2_033,r3_022,r4_004,r1_024,r1_027 --publish
-python -m eval.hand_grade sample          # 20 answers, 16 answerable, agent + baseline mixed; the judge's score is hidden in hand_grade_key.csv
-#  ... fill the `human` column of results\hand_grade.csv (1/0), then:
-python -m eval.hand_grade agree           # agreement + kappa overall / answerable / unanswerable, and whether the judge is lenient or strict
-python scripts\latency_bench.py 8         # COLD, unthrottled latency (spends ~100k tokens); quote these, not the table's latency rows
+python -m eval.run_eval --stratified single=10,multihop=12,numerical=10,ambiguous=6,unanswerable=10 --exclude r1_001,r1_020,r2_013,r2_033,r3_022,r4_004,r1_024,r1_027 --publish
 ```
-`results/per_question.jsonl` accumulates across runs, so partial runs never erase earlier ones. Without `--publish`, sampled runs write `results_partial.*` and leave this README alone.
+* **Order matters.** The runner goes question by question (scarce, agent-relevant types first: multi-hop, numerical, then the rest), running all four systems on each question.
+  If a rate limit ends the run (`STOPPED at question 17/48 ...`), every system has answered the *same* questions across all types, so the partial table is still a fair paired
+  comparison. Run the same command the next day: cached answers cost nothing and it resumes.
+* A published run also **deletes stale outputs** (`retrieval_only.md`, `results_partial.*`), embeds a fingerprint in `results.json`, `results.md` and this README, and appends a
+  generated "What this run supports" section. Sampled runs without `--publish` write `results_partial.*` and leave the README alone.
+* **Hand-grade after the run** (so the rows come from the final code): `python -m eval.hand_grade sample` writes a 20-answer sheet (17 answerable, agent and hybrid mixed; the judge's scores
+  are hidden in `hand_grade_key.csv`); fill the `human` column (1/0), then `python -m eval.hand_grade agree` (agreement, kappa, 95% interval, and whether the judge is lenient or strict).
+* **Latency:** `python scripts\latency_bench.py 8` runs cold and unthrottled (no cache, no pause). The table's latency rows include throttling and cached calls - do not quote them.
+* **Before you send anything to anyone:** `python scripts\check_consistency.py` must print `consistent`.
+
+### Frozen golden set and consistency
+* `eval/golden_set.lock` holds the SHA-256 of `golden_set.jsonl` (92 questions). `merge_golden` refuses to overwrite a frozen set (`--force` to invalidate results on purpose),
+  `verify_golden` and the tests fail if it changes. Re-freeze deliberately with `python -m eval.merge_golden --freeze`.
+* Every result file carries a **fingerprint**: golden-set hash, index hash + chunk count, pipeline-code hash, models. `scripts/check_consistency.py` fails when files come from different runs,
+  when the README table differs from `results.json`, or when results are **stale** (golden set, index or code changed since the run).
+
+### Why retrieval numbers can change between runs
+The retrieval ablation depends on the *index*, not on the golden set (which is frozen). In development Hit@1 for hybrid+rerank moved from 75.6 % to 79.5 % when the parser and chunker
+were fixed (paragraph numbers no longer read as table cells; whole tables with their lead-in sentence) - the chunk count and index hash in the fingerprint change accordingly. Different
+embedders / rerankers (the dependency-free fallbacks vs bge-small + cross-encoder) change it too. Compare only results with the same index hash; the fingerprint line says which.
 
 ## Results
 <!-- RESULTS:START -->
@@ -108,12 +123,18 @@ python scripts\latency_bench.py 8         # COLD, unthrottled latency (spends ~1
 | Empty answers from gpt-oss | hidden reasoning tokens consumed `max_tokens` | `reasoning_effort` + larger budget |
 | Misleading partial tables | systems compared on different questions; empty subsets shown as 0% | pair on common questions, CIs, sign tests, `n/a` |
 
+### What you may claim (read before the resume)
+* Retrieval: the ablation table (all 78 answerable golden questions) is solid and reproducible - quote it with the index fingerprint.
+* Prompting/refusal and retrieval effects: quote them only where the generated "What this run supports" section and the paired tests say there is a detectable difference.
+* The agent: quote its **cost** (tokens, calls) and, if the data show it, a *specific* gain (e.g. on multi-hop). If agent vs hybrid+rerank is "no detectable difference", say so - that is a legitimate, interview-ready finding.
+* Per-type or refusal percentages from fewer than ~10 questions: give counts ("7/9"), not percentages. Judge-based percentages are unvalidated until `hand_grade agree` has 12+ answerable labels.
+
 ## Limitations
 * The facts table / lookup tool needs "label | value" tables; it is unused for RBI directions (kept for the synthetic demo). The calculator is driven by the LLM.
 * Same-family judge; hand-graded agreement (n=20) is a rough check, not proof.
 * Retrieval is page-level; multi-paragraph answers that span chunks can still be missed (see `make diagnose`).
 * The free tier limits how often you can re-run the agent; token use per agent question is ~4x a single-shot answer. Retries now never re-issue a query that was already tried and stop when a retry adds no new evidence, but the cost per answered question is still several times a single-shot answer.
-* The evaluation is a stratified **sample** (about 46 questions), not all 92: intervals are wide and per-type cells are small, so report counts, intervals and paired tests, not single percentages.
+* The evaluation is a stratified **sample** (about 48 questions), not all 92: intervals are wide and per-type cells are small, so report counts, intervals and paired tests, not single percentages.
 * The offline rule-based backend and the synthetic corpus (`make demo`, `data/demo_*`) only demonstrate the machinery; the rules were written by the same author as the demo questions.
 * RBI documents are public, but check the RBI website terms before redistributing the PDFs or hosting a public demo.
 

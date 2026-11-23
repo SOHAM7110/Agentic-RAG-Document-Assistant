@@ -1,4 +1,4 @@
-.PHONY: install index eval-sample latency eval eval-retrieval demo test diagnose check-linking hand-grade golden clean
+.PHONY: install index eval-sample finalize freeze-golden latency eval eval-retrieval demo test diagnose check-linking hand-grade golden clean
 PY ?= python3
 
 install:            ## full stack: PyMuPDF, ChromaDB, bge-small + cross-encoder, LangGraph, FastAPI, Streamlit
@@ -10,8 +10,14 @@ index:              ## parse -> section-aware chunks -> embeddings -> vector sto
 eval-retrieval:     ## free: retrieval ablation only (no LLM, no API key)
 	$(PY) -m eval.run_eval --retrieval-only
 
-eval-sample: index  ## the planned ~2-3 day run: 40 answerable + 6 unanswerable questions, all four systems, resumes from cache (see README)
-	$(PY) -m eval.run_eval --stratified single=12,multihop=12,numerical=10,ambiguous=6,unanswerable=6 --exclude $(DEV_IDS) --publish
+eval-sample: index  ## the sampled evaluation (resumes from cache; stops cleanly at the free-tier limit); publishes results + README table
+	$(PY) -m eval.run_eval --stratified single=10,multihop=12,numerical=10,ambiguous=6,unanswerable=10 --exclude $(DEV_IDS) --publish
+
+finalize:           ## run before sharing: all result files must come from one run and match the current repo
+	$(PY) scripts/check_consistency.py
+
+freeze-golden:      ## freeze the golden set (sha256 lock); do this once, before the final run
+	$(PY) -m eval.merge_golden --freeze
 
 latency:            ## cold, unthrottled latency per system (spends tokens)
 	$(PY) scripts/latency_bench.py 8

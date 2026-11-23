@@ -11,6 +11,7 @@ from retrieval.retriever import Retriever, MODES
 from agent.graph import Agent, ENGINE
 from agent.baselines import NaiveRAG, HybridRAG, DenseGroundedRAG
 from .judge import Judge
+from . import fingerprint as F
 from . import metrics as M
 
 TYPES = ["single", "multihop", "numerical", "unanswerable", "ambiguous"]
@@ -43,26 +44,42 @@ def store_rows(rows: list[dict]):
             if l.strip():
                 x = json.loads(l); cur[(x["system"], x["id"])] = x
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    fp = F.compute()                      # rows remember which code + index produced them, so stale rows can be told apart later
     for x in rows:
-        cur[(x["system"], x["id"])] = dict(x, run=stamp)
+        cur[(x["system"], x["id"])] = dict(x, run=stamp, code=fp["code"], index=fp["index"])
     p.write_text("\n".join(json.dumps(x, default=str) for x in cur.values()) + "\n")
 
 
+TYPE_ORDER = ("multihop", "numerical", "single", "ambiguous", "unanswerable")
+
+
+def interleave(gold):
+    """Round-robin over question types (scarce / agent-relevant types first), so ANY prefix of the run is balanced across types."""
+    by = {t: [g for g in gold if g["type"] == t] for t in TYPE_ORDER}
+    out = []
+    while any(by.values()):
+        for t in TYPE_ORDER:
+            if by[t]: out.append(by[t].pop(0))
+    return out
+
+
 def run_systems(r, gold, gen_llm, judge, names=None):
-    """-> (rows, stop_message). On a long rate-limit (LLMQuotaError) it stops cleanly and returns what is finished."""
-    systems = {"naive_rag": NaiveRAG(r, gen_llm), "dense_grounded_rag": DenseGroundedRAG(r, gen_llm), "hybrid_rerank_rag": HybridRAG(r, gen_llm),
-               "agent": Agent(r, gen_llm, get_control_llm())}
+    """-> (rows, stop_message). Loops over QUESTIONS and, inside, over systems (agent first): if a rate limit ends the run, every system has
+    answered the same questions, spread across question types - never 'baselines finished, agent got through the first 20 ids'."""
+    systems = {"agent": Agent(r, gen_llm, get_control_llm()), "hybrid_rerank_rag": HybridRAG(r, gen_llm),
+               "dense_grounded_rag": DenseGroundedRAG(r, gen_llm), "naive_rag": NaiveRAG(r, gen_llm)}
     systems = {k: v for k, v in systems.items() if not names or k in names}
     by_id = {c["id"]: c for c in r.chunks}
     per_q, stop = [], ""
-    for name, s in systems.items():
-        for i, g in enumerate(gold, 1):
+    order = interleave(gold)
+    for i, g in enumerate(order, 1):
+        for name, s in systems.items():
             t0 = time.time()
             try:
                 res = s.run(g["question"])
                 corr = judge.correctness(g, res); faith = judge.faithfulness(res, by_id)
             except LLMQuotaError as e:
-                stop = f"STOPPED at {name} question {i}/{len(gold)} ({g['id']}): {e}"
+                stop = f"STOPPED at question {i}/{len(order)} ({g['id']}, {g['type']}) while running {name}: {e}"
                 print(f"[eval] {stop}", flush=True); break
             for c in res["citations"]: c["full_text"] = by_id[c["chunk_id"]]["text"]
             cit = M.citation_scores(res["citations"], g["gold_sources"], g["answer_keys"]) if g["type"] != "unanswerable" and not res["refused"] else \
@@ -73,10 +90,9 @@ def run_systems(r, gold, gen_llm, judge, names=None):
                           "loops": res["loops"], "tool_calls": res["tool_calls"], "terminated": res["terminated"], "degraded": res["degraded"],
                           "llm_error": res.get("llm_error", ""), "trace": [f"{t['node']}: {t['summary'][:160]}" for t in res["trace"]],
                           "n_citations": len(res["citations"])})
-            print(f"[eval] {name} {i}/{len(gold)} {g['id']:<8} {time.time() - t0:5.1f}s  correct={corr['score']} refused={res['refused']}", flush=True)
+            print(f"[eval] {i}/{len(order)} {g['id']:<8} {g['type']:<12} {name:<19} {time.time() - t0:5.1f}s correct={corr['score']} refused={res['refused']}", flush=True)
             store_rows(per_q[-1:])                                                                                       # saved as we go
         if stop: break
-        print(f"[eval] {name} done", flush=True)
     return per_q, stop
 
 
@@ -145,6 +161,33 @@ def findings(S, per_q):
     return out
 
 
+def claims_guard(S, per_q) -> list[str]:
+    """What this particular run does and does not justify - generated, so the README cannot quietly over-claim."""
+    out = []
+    agent = [r for r in per_q if r["system"] == "agent"]
+    ans = [r for r in agent if r["type"] != "unanswerable"]
+    n_un = len(agent) - len(ans)
+    for t in ("single", "multihop", "numerical", "ambiguous"):
+        n = sum(r["type"] == t for r in ans)
+        if n < 10: out.append(f"**{t}**: only {n} questions - too few for a per-type claim (report the count, not a percentage).")
+    out.append(f"**Refusal**: {n_un} unanswerable questions - " + ("enough to report a rate with its interval." if n_un >= 10 else "too few to quote a refusal rate; report the count only."))
+    jf = RESULTS_DIR / "judge_agreement.json"
+    if jf.exists():
+        j = json.loads(jf.read_text()); na = (j.get("answerable") or {}).get("n", 0)
+        out.append(f"**Judge validation**: {j['n']} hand-graded answers, {na} of them answerable - " + ("usable." if na >= 10 else "NOT enough answerable ones to validate the judge on answerable questions."))
+    else:
+        out.append("**Judge validation**: not done - correctness/faithfulness percentages are LLM-judge scores that no human has checked.")
+    a_, h_ = S.get("agent"), S.get("hybrid_rerank_rag")
+    if a_ and h_:
+        by = {s: {r["id"]: r for r in per_q if r["system"] == s} for s in ("agent", "hybrid_rerank_rag")}
+        ids = [i for i in by["agent"] if i in by["hybrid_rerank_rag"] and by["agent"][i]["type"] != "unanswerable"]
+        xo = sum(by["agent"][i]["correct"] >= .5 and by["hybrid_rerank_rag"][i]["correct"] < .5 for i in ids); yo = sum(by["hybrid_rerank_rag"][i]["correct"] >= .5 and by["agent"][i]["correct"] < .5 for i in ids)
+        pv = M.sign_test_p(xo, yo)
+        out.append(f"**Agent vs hybrid+rerank (answerable, n={len(ids)})**: " + ("a detectable difference." if pv < 0.05 else f"no detectable difference (p={pv:.2f}) - do not claim the agent is more accurate; the supported claim is its cost ({a_['tokens'] / max(h_['tokens'], 1):.1f}x tokens).")
+                   + " Report the pair counts and the interval, not just the percentages.")
+    return out
+
+
 def tables(abl, n_ans, S, per_q, meta, gold_n):
     pc = lambda x: "-" if x is None else f"{100 * x:.1f}"
     L = []
@@ -183,6 +226,14 @@ def tables(abl, n_ans, S, per_q, meta, gold_n):
         rs = [r for r in per_q if r["system"] == s]; k = sum(r["correct"] >= 0.5 for r in rs); lo, hi = M.wilson(k, len(rs))
         ci.append(f"{k}/{len(rs)} ({100 * lo:.0f}-{100 * hi:.0f}%)")
     L.append("| Correct / n (95% Wilson interval) | " + " | ".join(ci) + " |")
+    rc, rp = [], []
+    for s in names:
+        rs = [r for r in per_q if r["system"] == s]
+        n_un = sum(r["type"] == "unanswerable" for r in rs); n_ref = sum(r["refused"] for r in rs)
+        tp = sum(r["type"] == "unanswerable" and r["refused"] for r in rs); lo, hi = M.wilson(tp, n_un)
+        rc.append(f"{tp}/{n_un} ({100 * lo:.0f}-{100 * hi:.0f}%)" if n_un else "n/a"); rp.append(f"{tp}/{n_ref}" if n_ref else "n/a (no refusals)")
+    L.append("| Unanswerable questions refused (95% interval) | " + " | ".join(rc) + " |")
+    L.append("| Refusals that were correct / all refusals | " + " | ".join(rp) + " |")
     L.append("\n*Naive RAG is not asked to cite (its citation metrics are n/a). Hybrid and the agent use the same citation parser and the same post-hoc attribution rule. Latency includes any client-side throttling and excludes cached calls; use a cold run for latency claims.*")
     L.append("\n### Correctness by question type (%)\n")
     L.append("| System | " + " | ".join(TYPES) + " |\n|---|" + "---|" * len(TYPES))
@@ -194,6 +245,8 @@ def tables(abl, n_ans, S, per_q, meta, gold_n):
         L.append(f"| {SYS_LABEL[s]} | " + " | ".join(cells) + " |")
     L.append("\n### Findings (generated from the run)\n")
     for f in findings(S, per_q): L.append(f"- {f}")
+    L.append("\n### What this run supports (generated)\n")
+    for c in claims_guard(S, per_q): L.append(f"- {c}")
     jf = RESULTS_DIR / "judge_agreement.json"
     if jf.exists():
         j = json.loads(jf.read_text()); L.append(f"\n**Judge vs. human:** {100 * j['agreement']:.0f}% agreement, Cohen's kappa {j['cohen_kappa']} on {j['n']} hand-graded answers.")
@@ -269,7 +322,8 @@ def main():
         out = [f"*{len(gold)} golden questions ({n_ans} answerable); retrieval: `{ret_meta}`*\n", "| Retriever | Hit@1 | Hit@3 | Hit@5 | Recall@3 | Recall@5 | MRR |", "|---|---|---|---|---|---|---|"]
         for m in MODES:
             x = abl[m]; out.append(f"| {MODE_LABEL[m]} | {pc(x['hit@1'])} | {pc(x['hit@3'])} | {pc(x['hit@5'])} | {pc(x['recall@3'])} | {pc(x['recall@5'])} | {x['mrr']:.3f} |")
-        md = "\n".join(out); (RESULTS_DIR / "retrieval_only.md").write_text(md + "\n"); print(md); return
+        fp = F.compute(); md = F.comment(fp) + "\n" + "\n".join(out) + f"\n\n*{F.describe(fp)}*"
+        (RESULTS_DIR / "retrieval_only.md").write_text(md + "\n"); print(md); return
     if a.types:
         want = {s.strip() for s in a.types.split(",") if s.strip()}
         gold = [g for g in gold if g["type"] in want]
@@ -295,14 +349,19 @@ def main():
     per_all, per_q = per_q, [r for r in per_q if r["id"] in common]        # fair comparison: only questions finished by every system
     if len(common) < len(gold): stop = stop or f"{len(common)} of {len(gold)} requested questions were completed by every system; the table uses only those."
     S = summarize(per_q)
+    ctl = get_control_llm()
+    fp = F.compute(models=f"{gen.name} + control {ctl.name if ctl else 'same'} | judge {jud.name}")
     meta = {"gen": gen.name, "judge": jud.name + (" (rule-based)" if jud.offline else ""), "retrieval": ret_meta}
     partial = bool(stop) or (not a.publish and bool(a.limit or names or a.types or a.stratified))
-    (RESULTS_DIR / ("results_partial.json" if partial else "results.json")).write_text(json.dumps({"meta": meta, "retrieval_ablation": abl, "systems": S, "n_questions": len(gold)}, indent=1))
+    (RESULTS_DIR / ("results_partial.json" if partial else "results.json")).write_text(json.dumps({"meta": meta, "retrieval_ablation": abl, "systems": S, "n_questions": len(gold), "fingerprint": fp}, indent=1))
     store_rows(per_all)
     md = tables(abl, n_ans, S, per_q, meta, len(gold))
+    md = F.comment(fp) + f"\n*{F.describe(fp)}*\n\n" + md
     if stop: md = f"> **Run stopped early - results below cover only the questions finished.** {stop}\n\n" + md
     (RESULTS_DIR / ("results_partial.md" if partial else "results.md")).write_text(md + "\n")
     if not partial:
+        for stale in ("retrieval_only.md", "results_partial.md", "results_partial.json"):      # one published run = one consistent set of files
+            (RESULTS_DIR / stale).unlink(missing_ok=True)
         plots(abl, S); update_readme(md)
     print(md); print(f"\n[eval] done in {time.time() - t0:.0f}s -> results/")
 
