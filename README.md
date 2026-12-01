@@ -89,6 +89,8 @@ were fixed (paragraph numbers no longer read as table cells; whole tables with t
 embedders / rerankers (the dependency-free fallbacks vs bge-small + cross-encoder) change it too. Compare only results with the same index hash; the fingerprint line says which.
 
 ## Results
+> **Stale evaluation:** The agent prompts and verification flow changed after this report was generated. Rerun the documented stratified evaluation with `--publish` before using these metrics; `scripts\check_consistency.py` should then report `consistent`.
+
 <!-- RESULTS:START -->
 <!-- fingerprint: {"code": "034d03732a", "golden": "e43eac7d59", "id": "3327b70892", "index": "8f89b137e4", "models": "groq:openai/gpt-oss-120b + control groq:openai/gpt-oss-20b | judge groq:openai/gpt-oss-20b", "n_chunks": 4641, "n_golden": 92} -->
 *fingerprint `3327b70892`: golden `e43eac7d59` (92 questions), index `8f89b137e4` (4641 chunks), code `034d03732a`, models `groq:openai/gpt-oss-120b + control groq:openai/gpt-oss-20b | judge groq:openai/gpt-oss-20b`*

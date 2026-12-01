@@ -24,7 +24,7 @@ except Exception:                              # pragma: no cover
 
 class State(TypedDict, total=False):
     question: str; plan: dict; queries: list; loops: int; evidence: list; coverages: list; progress: int; tried: list; stalled: bool; model_insufficient: bool
-    sufficient: bool; reason: str; tool_results: list; answer: str; claims: list
+    sufficient: bool; reason: str; retry_after_verify: bool; tool_results: list; answer: str; claims: list
     citations: list; refused: bool; trace: list; tokens: int; degraded: bool; passages: list
 
 
@@ -263,6 +263,9 @@ class Agent:
             return "rewrite"
         return "verify"
 
+    def route_after_verify(self, st):
+        return "rewrite" if st.get("retry_after_verify") else "end"
+
     def route_after_rewrite(self, st):
         return "tools" if st.get("stalled") else "retrieve"
 
@@ -317,7 +320,7 @@ class Agent:
         t0 = time.perf_counter(); plan = st["plan"]
         if st.get("model_insufficient") and st.get("loops", 1) > 1 and st.get("progress", 1) == 0:
             reason = (st.get("reason", "") or "the passages do not state it") + " | the retry found no new evidence"
-            return {"answer": f"I can't answer this from the provided documents ({reason}).", "claims": [], "refused": True, "model_insufficient": True,
+            return {"answer": f"I can't answer this from the provided documents ({reason}).", "claims": [], "refused": True, "model_insufficient": True, "retry_after_verify": False,
                     "passages": [c["id"] for c in self._passages(st)], "trace": self._trace(st, "answer", "refused without a model call: retry added no evidence", t0)}
         passages = self._passages(st)
         num = {c["id"]: i for i, c in enumerate(passages, 1)}
@@ -342,10 +345,10 @@ class Agent:
         if refuse:
             reason = st.get("reason", "") + (" | rewritten searches found no new evidence" if st.get("loops", 1) > 1 and st.get("progress", 1) == 0 else "") + (" | no new query could be formed" if st.get("stalled") else "")
             text = f"I can't answer this from the provided documents ({reason or 'no supporting evidence found'})."
-            return {"answer": text, "claims": [], "refused": True, "passages": [c["id"] for c in passages], "model_insufficient": model_insufficient,
+            return {"answer": text, "claims": [], "refused": True, "passages": [c["id"] for c in passages], "model_insufficient": model_insufficient, "retry_after_verify": False,
                     "reason": st.get("reason", ""), "trace": self._trace(st, "answer", "refused: evidence insufficient" + (f" - missing: {st.get('reason', '')[:120]}" if model_insufficient else ""), t0)}
         text = " ".join(c["text"] + "".join(f"[{n}]" for n in c["cites"]) for c in claims)
-        return {"answer": text, "claims": claims, "refused": False, "model_insufficient": False, "passages": [c["id"] for c in passages],
+        return {"answer": text, "claims": claims, "refused": False, "model_insufficient": False, "retry_after_verify": False, "passages": [c["id"] for c in passages],
                 "trace": self._trace(st, "answer", f"{len(claims)} claim(s), {len({n for c in claims for n in c['cites']})} citation(s)" + (f" ({attributed} attributed post-hoc: model gave no [n] markers)" if attributed else ""), t0, answer=text)}
 
     def _claims_from_text(self, txt: str) -> list[dict]:
@@ -410,15 +413,19 @@ class Agent:
     def verify(self, st):
         t0 = time.perf_counter()
         if st["refused"]:
-            return {"verified": True, "trace": self._trace(st, "verify", "nothing to verify (refusal)", t0)}
+            return {"verified": True, "retry_after_verify": False, "trace": self._trace(st, "verify", "nothing to verify (refusal)", t0)}
         ids = st["passages"]; by_id = {c["id"]: c for c in self.r.chunks}
         pas = [ctx_text(by_id[i]) for i in ids]
         kept, dropped = [], []
         llm_flags = None
         if not self.llm.offline:
             tools_txt = "\n".join(f"TOOL RESULT {r['tool']}({r['args']}) = {r['output']}" for r in st.get("tool_results", []) if r["ok"])
-            user = f"Question (facts stated in the question are given and may be relied on): {st['question']}\n\nPassages:\n" + "\n".join(f"[{i}] {t}" for i, t in enumerate(pas, 1)) + (f"\n\nTool results (computed from the passages; arithmetic is correct):\n{tools_txt}" if tools_txt else "") + "\n\nClaims:\n" + "\n".join(
-                f"{i}. {c['text']} (cited: {c['cites']})" for i, c in enumerate(st["claims"], 1))
+            checks = []
+            for i, claim in enumerate(st["claims"], 1):
+                cited = [f"[{n}] {pas[n - 1]}" for n in claim["cites"] if 0 < n <= len(pas)]
+                excerpt = "\n".join(cited) if cited else "(no valid cited passage)"
+                checks.append(f"{i}. Claim: {claim['text']}\nCited passage excerpts:\n{excerpt}")
+            user = f"Question (explicit facts in it may be used as inputs): {st['question']}\n\n" + (f"Tool results:\n{tools_txt}\n\n" if tools_txt else "") + "Claims and their cited evidence:\n" + "\n\n".join(checks)
             out = self._llm(st, P.VERIFY_SYSTEM, user, lambda: None)
             if out and isinstance(out.get("results"), list):
                 llm_flags = {int(r["id"]): bool(r["supported"]) for r in out["results"] if "id" in r}
@@ -435,14 +442,19 @@ class Agent:
             pass
         else:
             self._rs()["tokens"] += approx_tokens("".join(pas) + st["answer"])
+        retry = bool(dropped) and st.get("loops", 0) < MAX_LOOPS and self._rs()["tokens"] <= TOKEN_BUDGET and not st.get("stalled")
+        retry_reason = "Unsupported draft claim(s): " + " | ".join(c["text"][:180] for c in dropped)
         if not kept:
             return {"answer": "I can't answer this reliably: none of the draft claims were supported by the cited passages.",
-                    "claims": [], "refused": True, "verified": False,
-                    "trace": self._trace(st, "verify", f"all {len(dropped)} claim(s) unsupported -> refuse", t0,
+                    "claims": [], "refused": True, "verified": False, "retry_after_verify": retry,
+                    "reason": retry_reason if retry else st.get("reason", ""),
+                    "trace": self._trace(st, "verify", f"all {len(dropped)} claim(s) unsupported -> " + ("retry retrieval" if retry else "refuse"), t0,
                                          dropped_claims=[f"{c['text'][:220]} (cites {c['cites']})" for c in dropped], llm_flags=llm_flags)}
         text = " ".join(c["text"] + "".join(f"[{n}]" for n in c["cites"]) for c in kept)
         msg = "all claims supported" if not dropped else f"revised: dropped {len(dropped)} unsupported claim(s)"
-        return {"answer": text, "claims": kept, "verified": not dropped,
+        if retry: msg += "; retry retrieval for dropped claim(s)"
+        return {"answer": text, "claims": kept, "verified": not dropped, "retry_after_verify": retry,
+                "reason": retry_reason if retry else st.get("reason", ""),
                 "trace": self._trace(st, "verify", msg, t0, kept=len(kept), dropped=len(dropped),
                                      dropped_claims=[f"{c['text'][:220]} (cites {c['cites']})" for c in dropped], llm_flags=llm_flags)}
 
@@ -455,7 +467,8 @@ class Agent:
         g.add_edge("plan", "retrieve"); g.add_edge("retrieve", "grade")
         g.add_conditional_edges("grade", self.route_after_grade, {"rewrite": "rewrite", "tools": "tools"})
         g.add_conditional_edges("rewrite", self.route_after_rewrite, {"retrieve": "retrieve", "tools": "tools"}); g.add_edge("tools", "answer")
-        g.add_conditional_edges("answer", self.route_after_answer, {"rewrite": "rewrite", "verify": "verify"}); g.add_edge("verify", END)
+        g.add_conditional_edges("answer", self.route_after_answer, {"rewrite": "rewrite", "verify": "verify"})
+        g.add_conditional_edges("verify", self.route_after_verify, {"rewrite": "rewrite", "end": END})
         return g.compile()
 
     def run(self, question: str) -> dict:
