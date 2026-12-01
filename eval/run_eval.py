@@ -277,10 +277,10 @@ def update_readme(md: str):
     import os
     p = ROOT / "README.md"
     if not p.exists() or os.getenv("UPDATE_README", "1") != "1": return
-    s = p.read_text()
+    s = p.read_text(encoding="utf-8")
     block = "<!-- RESULTS:START -->\n" + md + "\n<!-- RESULTS:END -->"
     s = re.sub(r"<!-- RESULTS:START -->.*?<!-- RESULTS:END -->", lambda m: block, s, flags=re.S)
-    p.write_text(s)
+    p.write_text(s, encoding="utf-8")
 
 
 def stratify(gold, quota: dict, seed: int = 1):

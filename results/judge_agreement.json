@@ -1,1 +1,33 @@
-{"n": 14, "agreement": 1.0, "cohen_kappa": 1.0}
+{
+ "n": 20,
+ "agreement": 1.0,
+ "agreement_95ci": [
+  0.84,
+  1.0
+ ],
+ "cohen_kappa": 1.0,
+ "judge_too_lenient": 0,
+ "judge_too_strict": 0,
+ "answerable": {
+  "n": 17,
+  "agreement": 1.0,
+  "agreement_95ci": [
+   0.82,
+   1.0
+  ],
+  "cohen_kappa": 1.0,
+  "judge_too_lenient": 0,
+  "judge_too_strict": 0
+ },
+ "unanswerable": {
+  "n": 3,
+  "agreement": 1.0,
+  "agreement_95ci": [
+   0.44,
+   1.0
+  ],
+  "cohen_kappa": null,
+  "judge_too_lenient": 0,
+  "judge_too_strict": 0
+ }
+}
