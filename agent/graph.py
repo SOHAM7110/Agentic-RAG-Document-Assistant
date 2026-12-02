@@ -424,7 +424,7 @@ class Agent:
             for i, claim in enumerate(st["claims"], 1):
                 cited = [f"[{n}] {pas[n - 1]}" for n in claim["cites"] if 0 < n <= len(pas)]
                 excerpt = "\n".join(cited) if cited else "(no valid cited passage)"
-                checks.append(f"{i}. Claim: {claim['text']}\nCited passage excerpts:\n{excerpt}")
+                checks.append(f"{i}. Claim: {claim['text']} (cited: {claim['cites']})\nCited passage excerpts:\n{excerpt}")
             user = f"Question (explicit facts in it may be used as inputs): {st['question']}\n\n" + (f"Tool results:\n{tools_txt}\n\n" if tools_txt else "") + "Claims and their cited evidence:\n" + "\n\n".join(checks)
             out = self._llm(st, P.VERIFY_SYSTEM, user, lambda: None)
             if out and isinstance(out.get("results"), list):
